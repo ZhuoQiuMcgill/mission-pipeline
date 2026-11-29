@@ -29,7 +29,8 @@ test('B.6/A.2 pending → live; replacement fences old commands and writes; pend
     assert.equal(generations(p.ctx.memory)[0]?.state, 'retired');
     assert.equal((await command43(p, ['sec','session'], pending.generation)).error.code, 'NOT_ALLOWED');
     await done43(p, ['sec','session','--filled-by','any/model'], again.generation);
-    assert.match((await done43(p, ['sec','handbook'], again.generation)).path, /secretary\/SECRETARY\.md$/);
+    // a native path (4.4.1: on Windows its separator is a backslash)
+    assert.match((await done43(p, ['sec','handbook'], again.generation)).path, /secretary[\\/]SECRETARY\.md$/);
     for (const name of ['next','dispatch','release','drain','renew','alerts']) assert.equal((await command43(p, ['pm',name])).error.code, 'NOT_ALLOWED', name);
     const old = secretary43(p, again.generation);
     try {
@@ -102,7 +103,12 @@ test('resident PM commands defer reconciliation; reads are pure apart from their
     for (const args of [['read','status','--no-mark'], ['read','blocked'], ['read','secretary']]) await done43(p, args);
     assert.deepEqual(operational(), count);
     const sec = secretary43(p, id);
-    try {const r = await secWait(sec, {since: before, timeout: 0}); assert.equal(r.timedOut, false);} finally {sec.memory.close();}
+    try {
+      // 4.4 (F8): recorded words alone call for no Secretary pass (4.3 woke on any write); a PM note does
+      assert.equal((await secWait(sec, {since: before, timeout: 0})).timedOut, true);
+      await done43(p, ['pm','note','start on the user words']);
+      assert.equal((await secWait(sec, {since: before, timeout: 0})).timedOut, false);
+    } finally {sec.memory.close();}
   } finally {p.cleanup();}
 });
 

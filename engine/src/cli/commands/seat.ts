@@ -4,7 +4,9 @@
 
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { parseFiller, seatCard, seatCheckout, seatFullRun, seatHandback, seatOwners, seatRead, seatRequestEvidence, seatRerun, seatRerunDetached, seatRerunWorker, seatWait, WAIT_DEFAULT_SECONDS, type FullRunMarker, type HandBackAnswer, type RerunResult, type WorkerMessage } from '../../process/index.ts';
+import { dispatchOver, parseFiller, seatCard, seatCheckout, seatFullRun, seatHandback, seatOwners, seatRead, seatRequestEvidence, seatRerun, seatRerunDetached, seatRerunWorker, seatWait, WAIT_DEFAULT_SECONDS, withInputWarnings, type FullRunMarker, type HandBackAnswer, type RerunResult, type WorkerMessage } from '../../process/index.ts';
+import { decodeInput, inputWarning } from '../../common/textInput.ts';
+import { artifactLines } from '../../seat/card.ts';
 import { LedgerError } from '../../memory/index.ts';
 import { flagBool, flagStr, positional, type ParsedArgs } from '../args.ts';
 import { ok, type Command, type CommandResult, type RunContext } from '../command.ts';
@@ -38,9 +40,14 @@ function answerResult(a: HandBackAnswer, p?: Project): CommandResult {
   const lines = [
     a.repeated ? `Hand-back of ${a.dispatch} was already recorded: nothing new${gone}.` : a.outcome === 'accepted' ? `Hand-back of ${a.dispatch} recorded${gone}.` : `Hand-back of ${a.dispatch} recorded but not accepted (${a.outcome === 'after-release' ? 'the dispatch was released before it arrived' : 'a stop covers it'})${gone}.`,
     ...(a.report !== null ? [`Report: .mission-pipeline/${a.report}`] : []),
-    ...(a.candidate !== null ? [`Candidate commit ${a.candidate.commit} on base ${a.candidate.base}: ${a.candidate.changedPaths.join(', ') || 'no changes'}`] : []),
+    // 4.4 (F4): what a Constructor that stopped to ask handed in is a parked commit, not a candidate
+    ...(a.candidate !== null ? [`${a.parked === true ? 'Parked commit (your edits so far, not a product)' : 'Candidate commit'} ${a.candidate.commit} on base ${a.candidate.base}: ${a.candidate.changedPaths.join(', ') || 'no changes'}`] : []),
     ...(a.candidate !== null && a.candidate.ignored.length > 0 ? [`Ignored files inside your write paths were not collected: ${a.candidate.ignored.join(', ')}${a.candidate.ignoredTotal > a.candidate.ignored.length ? ` (and ${a.candidate.ignoredTotal - a.candidate.ignored.length} more)` : ''}`] : []),
     ...(a.verification !== null ? a.verification.map((v) => `Verification ${v.evidence}: ${v.passed ? 'passed' : 'failed'} — ${v.summary}`) : []),
+    // 4.4 (F9): a Secretary decision says what became of it
+    ...(a.decision !== undefined ? [`Decision on ${a.decision.mission}/${a.decision.escalation}: ${a.decision.text}`] : []),
+    // 4.4 (G1): an Architect's reply says what became of it
+    ...(a.reply !== undefined ? [`Your reply on ${a.reply.mission}/${a.reply.escalation}: ${a.reply.text}`] : []),
     ...a.notes,
     'You are done: end here.',
   ];
@@ -62,7 +69,7 @@ const card: Command = {
 const read: Command = {
   group: 'seat',
   name: ['read'],
-  summary: 'one page of a material on your card (hash-checked; a missing or edited material is reported, never served)',
+  summary: 'fetch one page of a material on your card (hash-checked; the fetch is recorded; a missing or edited material is reported, never served)',
   usage: 'mp seat <dispatch> read <material> [--page <n>]',
   flags: { page: 'string' },
   async run(c, args) {
@@ -77,14 +84,15 @@ const read: Command = {
 const checkout: Command = {
   group: 'seat',
   name: ['checkout'],
-  summary: 'print the path of a read-only directory holding the commit your card names (shared with the other seats reading that commit; read there, never write)',
-  usage: 'mp seat <dispatch> checkout',
-  flags: {},
+  summary: 'print the path of a read-only directory holding the commit your card names (shared with the other seats reading that commit; read there, never write); a repair Architect, or an Architect answering a question on a task with an accepted product, reads it with --product <task>',
+  usage: 'mp seat <dispatch> checkout [--product <task>]',
+  flags: { product: 'string' },
   async run(c, args) {
-    const r = await seatCheckout(P(c).ctx, dispatchOf(args));
+    const product = flagStr(args, 'product');
+    const r = await seatCheckout(P(c).ctx, dispatchOf(args), product !== null ? { product } : {});
     const note =
       r.commit !== null
-        ? `\n(commit ${r.commit}: a read-only file snapshot without git metadata, shared with the other seats reading this commit; do not write there. git commands there reach the project's repository, so use the commit: git -C ${P(c).dir} show ${r.commit}, or git -C ${P(c).dir} diff ${r.commit}^ ${r.commit} for a candidate's change)`
+        ? `\n(commit ${r.commit}${r.product !== undefined ? `, the accepted product ${r.product} of task ${product}` : ''}: a read-only file snapshot without git metadata, shared with the other seats reading this commit; do not write there. git commands there reach the project's repository, so use the commit: git -C ${P(c).dir} show ${r.commit}, or git -C ${P(c).dir} diff ${r.commit}^ ${r.commit} for a candidate's change)`
         : '';
     return ok(`${r.path}${note}`, r);
   },
@@ -93,7 +101,7 @@ const checkout: Command = {
 /** A rerun's result as the seat reads it, foreground or from `wait` (4.1.3: with the last lines of its output, passing or failing). */
 function rerunLines(r: RerunResult): string[] {
   return [
-    `Run ${r.run}: ${r.passed ? 'passed' : 'failed'} — ${r.summary}${r.leaf !== null ? `\nSummary: .mission-pipeline/${r.leaf}` : ''}`,
+    `Run ${r.run}: ${r.passed ? 'passed' : 'failed'} — ${r.summary}${r.leaf !== null ? `\nSummary: .mission-pipeline/${r.leaf}` : ''}${artifactLines(r.artifacts ?? [])}`,
     ...(r.tail !== '' ? ['Last lines of its output:', r.tail, '(end of the output)'] : []),
     `Cite it as your card says: evidence:${r.run} (a judgment) or run:${r.run} (a blind experiment).`,
   ];
@@ -255,9 +263,11 @@ export function splitStdinDocument(doc: string, json: string | null): { readonly
   return { report: report === '' ? doc : `${report}\n`, json: last[1]! };
 }
 
-function stdinFiles(c: RunContext, dispatch: string, args: ParsedArgs, names: { readonly doc: string; readonly json: string; readonly jsonFlag: string }): { readonly doc: string; readonly json: string } {
+function stdinFiles(c: RunContext, dispatch: string, args: ParsedArgs, names: { readonly doc: string; readonly json: string; readonly jsonFlag: string; readonly files: string }): { readonly doc: string; readonly json: string; readonly warning: string | null } {
   if (c.io.stdin === undefined) throw usage('--stdin: no standard input');
-  const text = c.io.stdin();
+  // 4.4.1 (Windows): the one reader (a byte-order mark dropped, UTF-16 decoded); the files are written as UTF-8
+  const input = decodeInput(c.io.stdin(), 'the standard input', { stdin: true });
+  const text = input.text;
   if (text.trim() === '') throw usage('--stdin: the standard input is empty (your report, with the fields as its last ```json block)');
   const split = splitStdinDocument(text, flagStr(args, names.jsonFlag));
   if (split === null) throw refused('NO_JSON_BLOCK', `the document on stdin has no fenced \`\`\`json block: end it with the structured fields in one (the schema is on your card), or give them with --${names.jsonFlag} '<json>'`);
@@ -267,13 +277,13 @@ function stdinFiles(c: RunContext, dispatch: string, args: ParsedArgs, names: { 
   const json = join(dir, names.json);
   writeFileSync(doc, split.report);
   writeFileSync(json, split.json);
-  return { doc, json };
+  return { doc, json, warning: inputWarning(input, { file: names.files }) };
 }
 
 const handback: Command = {
   group: 'seat',
   name: ['handback'],
-  summary: 'hand back once: your report (Markdown) with your structured fields (JSON) on stdin, or as two files in .mission-pipeline/tmp/<dispatch>/',
+  summary: 'hand back once: your report (Markdown) with your structured fields (JSON) on stdin, or as two files in .mission-pipeline/tmp/<dispatch>/ (a Constructor that must stop to ask: "blocked": true with its questions; files outside the commit it hands in: "files", kept by mp); the folder is removed after the result is printed',
   usage: "mp seat <dispatch> handback --stdin [--result-json '<json>']   (the report on stdin; the fields as its LAST ```json block, or --result-json)\n       mp seat <dispatch> handback --report <report.md> --result <result.json>   [--filled-by \"<harness>/<model>\"]",
   flags: { report: 'string', result: 'string', stdin: 'boolean', 'result-json': 'string', 'filled-by': 'string' },
   decides: true,
@@ -282,15 +292,23 @@ const handback: Command = {
     const f = flagStr(args, 'filled-by');
     let report = flagStr(args, 'report');
     let result = flagStr(args, 'result');
+    let warning: string | null = null;
     if (flagBool(args, 'stdin')) {
       if (report !== null || result !== null) throw usage('--stdin or --report/--result, not both');
-      const files = stdinFiles(c, d, args, { doc: 'report.md', json: 'result.json', jsonFlag: 'result-json' });
+      const files = stdinFiles(c, d, args, { doc: 'report.md', json: 'result.json', jsonFlag: 'result-json', files: 'the files --report and --result' });
       report = files.doc;
       result = files.json;
+      warning = files.warning;
     } else if (flagStr(args, 'result-json') !== null) throw usage('--result-json goes with --stdin');
     if (report === null || result === null) throw usage("--stdin (your report on stdin, the fields as its last ```json block), or --report <file.md> --result <file.json>");
-    const a = await seatHandback(P(c).ctx, d, { report: fileArg(c, report), result: fileArg(c, result), ...(f !== null ? { filler: parseFiller(f) } : {}) });
-    return answerResult(a, P(c));
+    // 4.4 (F10, issue 65): the hand-back folder stays until the result is printed (afterOutput removes it)
+    const a = await seatHandback(P(c).ctx, d, { report: fileArg(c, report), result: fileArg(c, result), keepScratch: true, ...(f !== null ? { filler: parseFiller(f) } : {}) });
+    return answerResult(withInputWarnings(a, [warning]), P(c));
+  },
+  afterOutput(c, r) {
+    const a = r.json as HandBackAnswer;
+    // review p9-5: a cited file of the folder that could not be copied keeps it (the sweep may remove it later)
+    if (a.kind === 'recorded' && c.project !== null) dispatchOver(c.project.ctx, a.dispatch, undefined, { keepTmp: a.keepScratch === true });
   },
 };
 
@@ -305,15 +323,17 @@ const requestEvidence: Command = {
     const f = flagStr(args, 'filled-by');
     let request = flagStr(args, 'request');
     let notes = flagStr(args, 'notes');
+    let warning: string | null = null;
     if (flagBool(args, 'stdin')) {
       if (request !== null || notes !== null) throw usage('--stdin or --request/--notes, not both');
-      const files = stdinFiles(c, d, args, { doc: 'notes.md', json: 'request.json', jsonFlag: 'request-json' });
+      const files = stdinFiles(c, d, args, { doc: 'notes.md', json: 'request.json', jsonFlag: 'request-json', files: 'the files --request and --notes' });
       notes = files.doc;
       request = files.json;
+      warning = files.warning;
     } else if (flagStr(args, 'request-json') !== null) throw usage('--request-json goes with --stdin');
     if (request === null || notes === null) throw usage("--stdin (your notes on stdin, the request as their last ```json block), or --request <file.json> --notes <file.md>");
     const a = await seatRequestEvidence(P(c).ctx, d, { request: fileArg(c, request), notes: fileArg(c, notes), ...(f !== null ? { filler: parseFiller(f) } : {}) });
-    return answerResult(a);
+    return answerResult(withInputWarnings(a, [warning]));
   },
 };
 

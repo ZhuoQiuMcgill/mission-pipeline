@@ -31,8 +31,21 @@
 //   commit                  { author?, committer? } as "Name <email>": the identity of the commits
 //                           `mp` writes (4.1.2); default Mission Pipeline <mp@localhost>; the
 //                           committer defaults to the author
+//   mustReadWarnPages       (4.4) a dispatch whose must-read material has more pages warns whoever
+//                           dispatches it; default 6; it refuses nothing
+//   cardWarnBytes           (4.4) a dispatch whose card is larger warns whoever dispatches it, naming
+//                           its largest sections; default 65536; it refuses nothing
+//   loops                   (4.4) { rework }: the reworks a task's rework loop allows before the
+//                           Secretary decides (6.5); default 2; a change applies to loops not used up yet
+//   limits                  (4.4) { worktrees?, freeBytes? }: while this many worktrees are on disk, or
+//                           the project's disk has fewer free bytes, new Constructor steps are held
+//                           with the reason shown (`mp read scratch` lists the space); default none;
+//                           claims at the same moment can exceed a limit by a few (it is no quota)
+//   standardsWarn           (4.4) above this many standards on a task, the feasibility reviewer and the PM
+//                           are told (rework rises with their number); default 7; it refuses nothing
 
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { nulNote, readInputFile, type InputText } from '../common/textInput.ts';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { environmentConfig } from '../evaluator/index.ts';
@@ -85,6 +98,16 @@ export const ConfigSchema = z
     // missions whose tasks start on their dependencies' verified hand-backs, while those are still in review (a project
     // setting: it removes no check; the dependent's acceptance waits for the dependency's; never an integration task)
     startOnHandback: z.array(z.string().min(1).max(200)).max(200).optional(),
+    // 4.4 (F16): above this many must-read pages a dispatch warns whoever dispatches it (the Secretary while one is live); default 6
+    mustReadWarnPages: z.number().int().min(1).max(10_000).optional(),
+    // 4.4 (G3): above this many bytes a dispatch's card warns whoever dispatches it, naming its largest sections; default 65536
+    cardWarnBytes: z.number().int().min(1024).max(1_000_000_000).optional(),
+    // 4.4 (F12 c): the rework cap per lineage (6.5, LOOP_CAPS.rework); absent: 2, as in 4.3
+    loops: z.object({ rework: z.number().int().min(0).max(100).optional() }).strict().optional(),
+    // 4.4 (F6, H-3): while one is passed, new Constructor steps are held with the reason shown; default none
+    limits: z.object({ worktrees: z.number().int().min(1).max(100_000).optional(), freeBytes: z.number().int().min(0).optional() }).strict().optional(),
+    // 4.4 (F10): above this many standards on a task the feasibility reviewer and the PM are told; default 7; it refuses nothing
+    standardsWarn: z.number().int().min(1).max(1_000).optional(),
   })
   .strict();
 
@@ -207,10 +230,13 @@ export function readConfig(projectDir: string): ProjectConfig {
   const file = configPath(projectDir);
   if (!existsSync(file)) return defaultConfig({ targetBranch: 'main', versionCommands: [] });
   let raw: unknown;
+  // 4.4.1 (Windows): the one reader (a byte-order mark an editor wrote is dropped, UTF-16 decoded); `mp config` prints its warning
+  let input: InputText | null = null;
   try {
-    raw = JSON.parse(readFileSync(file, 'utf8'));
+    input = readInputFile(file, '.mission-pipeline/config.json');
+    raw = JSON.parse(input.text);
   } catch (e) {
-    throw new CliError('BAD_CONFIG', `.mission-pipeline/config.json is not JSON: ${(e as Error).message}`, { exitCode: EXIT.REFUSED });
+    throw new CliError('BAD_CONFIG', `.mission-pipeline/config.json is not JSON: ${(e as Error).message}${input !== null ? nulNote(input, 'it') : ''}`, { exitCode: EXIT.REFUSED });
   }
   return parseConfig(raw);
 }

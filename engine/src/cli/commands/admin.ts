@@ -1,18 +1,21 @@
 // The project's own commands (design 4.1 §3.1, §4.1, §9): `mp init`, `mp config`, `mp recompute`,
 // `mp docs update`.
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { readInputFile } from '../../common/textInput.ts';
 import { recompute } from '../../evaluator/index.ts';
 import { flagBool, flagStr, positional } from '../args.ts';
 import { ok, type Command, type RunContext } from '../command.ts';
 import { CliError, EXIT, usage } from '../errors.ts';
 import { configPath, DEFAULT_COMMIT_IDENT, experimentCommandTimeoutOf, fullSuiteSource, parseConfig, readConfig, shellsInEffect } from '../config.ts';
 import { fullSuiteOf } from '../../common/fullSuite.ts';
+import { LOOP_CAPS } from '../../common/records.ts';
 import { copyDocs, mpInit, mpVersion, type PointerTarget } from '../init.ts';
 import type { Project } from '../project.ts';
 import { section } from '../render.ts';
 import { wiText } from '../render.ts';
+import { bytesText } from '../../process/holds.ts';
 
 function P(c: RunContext): Project {
   if (c.project === null) throw new CliError('NOT_INITIALIZED', 'no project', { exitCode: EXIT.NO_PROJECT });
@@ -22,7 +25,7 @@ function P(c: RunContext): Project {
 const init: Command = {
   group: 'admin',
   name: ['init'],
-  summary: 'create .mission-pipeline/ in this project: the memory, the role descriptions and PM handbook, config.json, the git exclude',
+  summary: 'create .mission-pipeline/ in this project: the memory, the role descriptions, both handbooks and the WI pages, config.json, the git exclude',
   usage: 'mp init [--pointer claude|agents|both|none] [--target-branch <branch>]   (in the project folder, or with --project <dir>)',
   flags: { pointer: 'string', 'target-branch': 'string' },
   noProject: true,
@@ -57,12 +60,15 @@ const config: Command = {
     const p = P(c);
     const file = configPath(p.dir);
     if (!existsSync(file)) return ok('No config.json: the defaults are used (target branch main, no full suite, no version commands). mp init writes one.', readConfig(p.dir));
-    const cfg = parseConfig(JSON.parse(readFileSync(file, 'utf8')));
+    // 4.4.1 (Windows): the one reader (a byte-order mark an editor wrote is dropped, UTF-16 decoded), and its warning
+    const input = readInputFile(file, '.mission-pipeline/config.json');
+    const cfg = parseConfig(JSON.parse(input.text));
     const src = fullSuiteSource(cfg);
     const suite = fullSuiteOf(cfg);
     const shells = shellsInEffect(cfg);
     const lines = [
       `.mission-pipeline/config.json is valid.`,
+      ...(input.warning !== null ? [input.warning] : []),
       ...(src.both ? ['Warning: both fullSuite and the deprecated closingChecks are present; fullSuite is used and closingChecks is ignored (remove it).'] : []),
       `Target branch: ${cfg.targetBranch}`,
       ...section('Local tests: verificationCommands (the Architect may assign them to tasks)', cfg.verificationCommands.map((x) => `${x.id}: ${typeof x.command === 'string' ? x.command : x.command.join(' ')}`), 'none'),
@@ -79,6 +85,10 @@ const config: Command = {
       // 4.1.3 (E-2): a project setting is not a waiver; the key still waives (labelled so) so running missions go on
       ...((cfg.planReviewsWaived ?? []).length > 0 ? [`Warning: planReviewsWaived is deprecated (a project setting is not a waiver). It still waives the plan reviews of ${cfg.planReviewsWaived!.join(', ')}, labelled "waived by config; no words on record". Record the user's words instead: mp pm waive <mission> plan-reviews --words W-<n> (--plan <dplan> for one plan version), then remove the key.`] : []),
       ...section('Tasks that start on their dependencies\' verified hand-backs while those are in review: startOnHandback (fast mode; never an integration task; the acceptance still waits)', cfg.startOnHandback ?? [], 'none'),
+      // 4.4 (F12 c): the rework cap per lineage
+      `Reworks a task's rework loop allows before the Secretary decides: ${cfg.loops?.rework ?? LOOP_CAPS.rework}${cfg.loops?.rework === undefined ? ' (loops.rework not set: the default)' : ' (loops.rework)'}`,
+      // 4.4 (F6, H-3)
+      `Disk limits: ${cfg.limits?.worktrees === undefined && cfg.limits?.freeBytes === undefined ? 'none' : [cfg.limits.worktrees !== undefined ? `worktrees ${cfg.limits.worktrees}` : '', cfg.limits.freeBytes !== undefined ? `freeBytes ${bytesText(cfg.limits.freeBytes)}` : ''].filter((x) => x !== '').join(', ')} (while one is passed, new Constructor steps are held; mp read scratch)`,
       `Command timeout: ${Math.round(cfg.commandTimeoutMs / 1000)} s`,
       `Experiment command timeout (an exploration's experiment reruns): ${Math.round(experimentCommandTimeoutOf(cfg) / 1000)} s${cfg.experimentCommandTimeoutMs === undefined ? ' (experimentCommandTimeoutMs not set: the command timeout)' : ''}`,
       // 4.1.3 (#27): the shell in effect per run class
@@ -107,7 +117,7 @@ const recomputeCmd: Command = {
 const docs: Command = {
   group: 'admin',
   name: ['docs'],
-  summary: 'refresh the role descriptions and the PM handbook in .mission-pipeline/ from the installed mp',
+  summary: 'refresh the role descriptions, both handbooks and the WI pages in .mission-pipeline/ from the installed mp (run it after every upgrade)',
   usage: 'mp docs update',
   flags: {},
   async run(c, args) {
